@@ -2,7 +2,7 @@
 
 Time Log is a time tracker that keeps its data in the browser of the user. A small server on the
 user's computer (`time-log-server.mjs`) lets you read that data, start a
-new timer and pause a timer you started.
+new timer and pause the running one.
 
 ```
 AI assistant → http://127.0.0.1:4777 → open Time Log tab → data in the browser
@@ -30,10 +30,10 @@ curl -s -X POST http://127.0.0.1:4777/call/summary \
 ## Rules
 
 - **Call `status` first.** It gives today's date, the time zone and the name of the user.
-- **You can only start a new timer and pause one started by AI.** Entries cannot be added for the
+- **You can only start a new timer and pause the running one**, whoever started it. Entries cannot be added for the
   past, edited or deleted. If the user asks for that, tell them to do it in Time Log.
-- **Do not touch the timer of the user.** While it runs, `start_timer` and `pause_timer` are refused.
 - **A start and a pause happen at once**, without a confirmation. Do them only when the user asks.
+  The user gets a notification.
 - **Only the status `done` means it happened.** After any error check with `status`.
 - **Each browser has its own data.** You work with one of them; the user switches with **Use here**
   in the menu of Time Log. If entries seem to be missing, tell them which `browser` you see.
@@ -50,8 +50,8 @@ curl -s -X POST http://127.0.0.1:4777/call/summary \
 ### `status`
 
 No arguments. The user, the `browser` whose data this is, `now`, `timeZone`, the running `timer`, `today`, and `monthBalance`:
-`difference` below zero is undertime, above zero — overtime. `timer.startedByAi` tells if you may
-pause it.
+`difference` below zero is undertime, above zero — overtime. `timer.startedByAi` tells if AI
+started it.
 
 ### `list_entries`
 
@@ -80,7 +80,8 @@ it is found by the task code, as in the app. The tag "T" is set only by the user
 { "description": "TWD-12 Review", "project": "Alpha", "tags": ["meeting"] }
 ```
 
-The timer starts at once. A running timer started by AI is paused by that. To continue paused work, start a timer with the same description, project and tags: Time Log shows
+The timer starts at once. A running timer, also one of the user, is paused by that; the
+answer gives it as `paused`. To continue paused work, start a timer with the same description, project and tags: Time Log shows
 such entries as one group.
 
 ### `pause_timer`
@@ -94,11 +95,10 @@ Both answer `{"status": "done", "entry": {…}}` or an error.
 **"How much undertime do I have?"** → `status`, answer from `monthBalance.difference`. For the days
 that caused it → `summary` from the first day of the month to today.
 
-**"Start working on TWD-12"** → `status` (is a timer running, whose?) → `start_timer` → report
+**"Start working on TWD-12"** → `status` (what is running now?) → `start_timer` → report
 the result.
 
-**"I am taking a break"** → `status` → if `timer.startedByAi`, `pause_timer`; otherwise the user
-stops their timer themselves.
+**"I am taking a break"** → `pause_timer` → report the time.
 
 **"What have I not moved to Jira this week?"** → `list_entries` with `tracked: false`.
 
