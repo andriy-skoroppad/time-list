@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 /** Changes together with the site (src/app/features/ai/ai-protocol.ts). */
-export const PROTOCOL = 3;
+export const PROTOCOL = 4;
 export const DEFAULT_PORT = 4777;
 const HOST = '127.0.0.1';
 const SITE = 'https://andriy-skoroppad.github.io';
@@ -26,6 +26,8 @@ const MAX_MESSAGE = 16 * 1024 * 1024;
 const READ_TIMEOUT_MS = 20_000;
 const PING_MS = 20_000;
 const HELLO_TIMEOUT_MS = 5_000;
+/** A reloaded page or the next tab of the same browser has this long to take its place back. */
+const HANDOVER_MS = 5_000;
 
 // ---------------------------------------------------------------- commands
 
@@ -36,7 +38,7 @@ export const TOOLS = [
   {
     name: 'status',
     description:
-      'Who the data belongs to, the current time and time zone, the running timer, today and the ' +
+      'Who the data belongs to and in which browser it is, the current time and time zone, the running timer, today and the ' +
       'balance of the current month (negative = undertime, positive = overtime). Call it first.',
     inputSchema: NO_ARGS,
     annotations: { readOnlyHint: true },
@@ -247,23 +249,65 @@ class Socket {
 
 // ---------------------------------------------------------------- the bridge
 
-/** Requests to the connected tab. */
+/**
+ * Any number of browsers may be connected, but each has its own data, so the assistant works with
+ * one of them: the first, or the one where the user pressed "Use here". It stays the active one
+ * until it is closed.
+ */
 class Bridge {
-  tab = null;
+  #tab = null;
+  /** socket → { id, name } of its browser, in the order of connecting. */
+  #browsers = new Map();
+  /** The browser the active place belongs to, also while its page is reloading. */
+  #owner = null;
+  #handover;
   #calls = new Map();
   #next = 1;
 
-  attach(socket) {
-    this.tab = socket;
-    socket.onmessage = (m) => this.#onMessage(m);
+  constructor(handoverMs) {
+    this.handoverMs = handoverMs;
   }
 
-  detach() {
-    this.tab = null;
-    for (const call of this.#calls.values()) {
+  attach(socket, browser, use) {
+    this.#browsers.set(socket, browser);
+    socket.onmessage = (m) => this.#onMessage(socket, m);
+    if (use || this.#owner === null || (!this.#tab && this.#owner === browser.id)) {
+      this.#activate(socket);
+    } else this.#tell(socket);
+  }
+
+  detach(socket) {
+    if (!this.#browsers.delete(socket)) return;
+    for (const [id, call] of this.#calls) {
+      if (call.socket !== socket) continue;
+      this.#calls.delete(id);
       call.reject(new CallError(LOST, 503));
     }
-    this.#calls.clear();
+    if (this.#tab !== socket) return;
+    this.#tab = null;
+    const same = [...this.#browsers].find(([, browser]) => browser.id === this.#owner);
+    if (same) return this.#activate(same[0]);
+    this.#handover = setTimeout(() => {
+      this.#owner = null;
+      const [next] = this.#browsers.keys();
+      if (next) this.#activate(next);
+    }, this.handoverMs);
+  }
+
+  stop() {
+    clearTimeout(this.#handover);
+  }
+
+  #activate(socket) {
+    clearTimeout(this.#handover);
+    this.#tab = socket;
+    this.#owner = this.#browsers.get(socket).id;
+    for (const each of this.#browsers.keys()) this.#tell(each);
+  }
+
+  #tell(socket) {
+    const browser = this.#browsers.get(this.#tab)?.name ?? '';
+    socket.send({ t: 'active', active: socket === this.#tab, browser });
   }
 
   async call(name, args) {
@@ -275,7 +319,8 @@ class Bridge {
   }
 
   #ask(name, args) {
-    if (!this.tab) return Promise.reject(new CallError(NO_TAB, 503));
+    const socket = this.#tab;
+    if (!socket) return Promise.reject(new CallError(NO_TAB, 503));
     const id = this.#next++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -286,14 +331,14 @@ class Bridge {
         clearTimeout(timer);
         fn(value);
       };
-      this.#calls.set(id, { resolve: done(resolve), reject: done(reject) });
-      this.tab.send({ t: 'call', id, name, args });
+      this.#calls.set(id, { socket, resolve: done(resolve), reject: done(reject) });
+      socket.send({ t: 'call', id, name, args });
     });
   }
 
-  #onMessage(m) {
+  #onMessage(socket, m) {
     const call = m?.t === 'result' && this.#calls.get(m.id);
-    if (!call) return;
+    if (!call || call.socket !== socket) return;
     this.#calls.delete(m.id);
     if (m.ok) call.resolve(m.data);
     else call.reject(new CallError(String(m.error)));
@@ -366,8 +411,12 @@ async function readJson(req) {
   }
 }
 
-export function createBridgeServer({ origins = [], log = () => {} } = {}) {
-  const bridge = new Bridge();
+export function createBridgeServer({
+  origins = [],
+  log = () => {},
+  handoverMs = HANDOVER_MS,
+} = {}) {
+  const bridge = new Bridge(handoverMs);
   const sockets = new Set();
 
   const server = createServer(async (req, res) => {
@@ -416,23 +465,23 @@ export function createBridgeServer({ origins = [], log = () => {} } = {}) {
     );
     const socket = new Socket(raw);
     sockets.add(socket);
+    let name = '';
     const hello = setTimeout(() => socket.close(1002, 'no hello'), HELLO_TIMEOUT_MS);
     socket.onclose = () => {
       clearTimeout(hello);
       sockets.delete(socket);
-      if (bridge.tab === socket) {
-        bridge.detach();
-        log('Time Log disconnected.');
-      }
+      if (name) log(`Disconnected: ${name}`);
+      bridge.detach(socket);
     };
     socket.onmessage = (m) => {
       clearTimeout(hello);
       if (m?.t !== 'hello') return socket.close(1002, 'hello expected');
       if (m.protocol !== PROTOCOL) return socket.close(4002, String(PROTOCOL));
-      if (bridge.tab) return socket.close(4003, 'busy');
-      bridge.attach(socket);
+      const browser = { id: String(m.device?.id), name: String(m.device?.name) };
+      name = `${browser.name}, user "${m.user}"`;
+      log(`Connected: ${name}`);
       socket.send({ t: 'welcome', protocol: PROTOCOL });
-      log(`Time Log connected (user "${m.user}").`);
+      bridge.attach(socket, browser, m.use === true);
     };
   });
 
@@ -447,6 +496,7 @@ export function createBridgeServer({ origins = [], log = () => {} } = {}) {
   }, PING_MS);
   server.on('close', () => clearInterval(pings));
   server.stop = () => {
+    bridge.stop();
     for (const socket of sockets) socket.close(1001, 'server stopped');
     server.close();
     server.closeAllConnections();
